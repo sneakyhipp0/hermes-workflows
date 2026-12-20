@@ -1,0 +1,96 @@
+name: workflows
+version: 2.1.0
+kind: general
+description: Workflows - hand a task to a team of agents (build, test, review, fix) that run as real Hermes sessions
+author: sneakyhipp0
+license: MIT
+homepage: https://github.com/sneakyhipp0/hermes-workflows
+tags: [workflows, agents, code-review, desktop]
+requires_hermes: ">=1.0.3"
+provides_tools:
+  - workflow_list
+  - workflow_start
+  - workflow_use
+  - workflow_status
+  - workflow_approve
+  - workflow_continue
+  - workflow_accept
+  - workflow_plan
+provides_hooks:
+  - pre_llm_call
+config_schema:
+  claude_code_host:
+    type: str
+    default: ""
+    label: Claude Code host model
+    description: >-
+      provider/model of the session that drives Claude Code CLI in "Claude Code" steps (it only launches Claude Code
+      and relays its result, so a small or local model is enough). Empty uses the profile's default model.
+  claude_code_rules:
+    type: str
+    default: ""
+    label: Rules for Claude Code steps
+    description: Your own rules added to every Claude Code step, e.g. "Use model opus on my subscription, never an API key."
+  block_fallback:
+    type: bool
+    default: false
+    label: Refuse steps that could fall back to another model
+    description: >-
+      On: steps on a custom provider or the profile default refuse to start when the profile has a fallback model
+      configured, so nothing is spent on a model nobody chose. Off: they run; a step answered by another model is
+      still refused afterwards.
+  step_effort:
+    type: dict
+    default: {}
+    label: Reasoning effort per step model
+    description: >-
+      Model name -> effort (none, minimal, low, medium, high, xhigh) for steps on that model, overriding the
+      profile's effort. Example {"my-local-model": "medium"}.
+  local_providers:
+    type: list
+    default: []
+    label: Local model server providers
+    description: >-
+      Provider names served by a local model server that holds one model at a time (a GPU box, a Mac). Their steps
+      are batched by model so the server switches models as rarely as possible. Empty: all steps run as cloud steps.
+  local_parallel:
+    type: int
+    default: 4
+    label: Requests at once on the local server
+    description: How many steps may run at once on the model the local server has loaded (1-16).
+  local_one_at_a_time:
+    type: list
+    default: []
+    label: Local model groups that take one request at a time
+    description: Groups (see local_model_groups) that the local server serves one request at a time.
+  local_model_groups:
+    type: dict
+    default: {}
+    label: Local model groups
+    description: >-
+      Model-name fragment -> group, for models that share one loaded model on the server (first match wins;
+      otherwise each model is its own group). Example {"deepseek": "deepseek", "qwen": "qwen"}.
+  local_status_url:
+    type: str
+    default: ""
+    label: Local server status address (optional)
+    description: >-
+      An http(s) address that answers JSON {"mode": "<loaded group>", "switching": true|false}. Lets Workflows start
+      steps for the model that is already loaded and show switching problems. Empty: not used.
+  media_folder:
+    type: str
+    default: ""
+    label: Pictures and video output folder
+    description: Where a pictures/video run keeps its files (one folder per run). Empty uses Videos/Hermes Workflows.
+  media_skills:
+    type: list
+    default: []
+    label: Pictures and video skills
+    description: >-
+      Names of the image/video skills that pictures-and-video steps must use (their folders are found in the root
+      home's skills). Empty: steps use whatever image/video skills their profile has.
+  media_rules:
+    type: str
+    default: ""
+    label: Extra rendering rules
+    description: Your own rules added to every pictures/video step, e.g. "Render on the studio PC only."
