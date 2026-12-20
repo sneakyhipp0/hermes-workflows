@@ -179,16 +179,16 @@ def wf_setting(key: str, default: Any, profile: str = "default") -> Any:
 
 def step_profile(run: dict) -> str:
     """The profile a run's step sessions live in: the profile of the chat that started it."""
-    return run.get("step_profile") or run["profile"]
+    return run.get("step_profile") or run.get("profile") or "default"
 
 
 def now() -> float:
     return round(time.time(), 3)
 
 
-def media_root() -> Path:
+def media_root(profile: str = "default") -> Path:
     """Where a pictures/video run without a named folder keeps its output (one folder per run)."""
-    return Path(os.environ.get("WORKFLOWS_MEDIA_ROOT") or wf_setting("media_folder", "")
+    return Path(os.environ.get("WORKFLOWS_MEDIA_ROOT") or wf_setting("media_folder", "", profile)
                 or (Path.home() / "Videos" / "Hermes Workflows"))
 
 
@@ -745,11 +745,11 @@ class HermesAPI:
     def chat(self, profile: str, session_id: str, message: str, who: str, deadline: Optional[float] = None,
              on_run: Optional[Callable[[str], None]] = None) -> str:
         body: dict = {"message": message}
-        provider, model = split_who(who)
+        provider, model = split_who(who, profile)
         custom = is_custom(provider, profile)
         if model:
             body.update(model=model, provider=route_provider(provider, profile))
-            effort = step_effort(model)
+            effort = step_effort(model, profile)
             if effort:
                 body["model_options"] = {"reasoning": {"enabled": True, "effort": effort}}
             if not custom:
@@ -772,6 +772,8 @@ class HermesAPI:
             raise RuntimeError("Hermes did not confirm the model lock for this step; result refused.")
         if model:
             verify_runtime(profile, session_id, provider, model, effective_id=str(out.get("session_id") or ""))
+        else:
+            verify_default(profile, session_id, effective_id=str(out.get("session_id") or ""))
         return Reply(((out.get("message") or {}).get("content") or "").strip(),
                      str(out.get("session_id") or "") or session_id)
 
@@ -949,16 +951,58 @@ def verify_runtime(profile: str, session_id: str, provider: str, model: str, eff
             raise RuntimeError(f"This step asked for provider {provider} but {r['provider']} answered; result refused.")
 
 
+def profile_default_model(profile: str) -> str:
+    """The model the profile's OWN config.yaml names as its default ('' when it names none or can't be read): the
+    root profile's model is not this profile's."""
+    import yaml
+    try:
+        cfg = yaml.safe_load((profile_home(profile) / "config.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:
+        cfg = {}
+    for cfg in [cfg] if isinstance(cfg, dict) else []:
+        m = cfg.get("model")
+        if isinstance(m, str) and m.strip():
+            return m.strip()
+        if isinstance(m, dict):
+            for key in ("default", "name", "model"):
+                if isinstance(m.get(key), str) and m[key].strip():
+                    return m[key].strip()
+    return ""
+
+
+def verify_default(profile: str, session_id: str, effective_id: str = "") -> None:
+    """A step on the profile's default model has no Hermes model lock. With the block_fallback setting on, a profile
+    with a fallback chain never runs it; with it off, refuse the result unless every turn - in every session segment -
+    was answered by the profile's default model (or, when the config doesn't name one, by one single model)."""
+    if wf_setting("block_fallback", False, profile):
+        return                                      # no fallback could have answered: checked before the turn
+    routes = []
+    for sid in session_segments(profile, session_id, effective_id):
+        seg = session_routes(profile, sid)
+        if not seg:
+            raise RuntimeError(f"Hermes did not record which model answered in session {sid}; result refused.")
+        routes += seg
+    want = profile_default_model(profile)
+    used = {r["model"] for r in routes}
+    if want and used != {want}:
+        raise RuntimeError(f"This step was meant for profile {profile}'s default model {want}, but "
+                           f"{', '.join(sorted(m for m in used if m != want)) or 'another model'} answered part of it "
+                           "(a fallback?); result refused.")
+    if not want and len(used) > 1:
+        raise RuntimeError(f"Several models answered this step ({', '.join(sorted(used))}), so a fallback may have "
+                           "answered part of it; result refused.")
+
+
 # Reasoning effort pinned per step model (setting step_effort, e.g. {"my-local-model": "medium"}), overriding the
 # profile's agent.reasoning_effort for that step's turns only (sent as the chat call's model_options; Hermes applies
 # it to the turn). Useful for a local model that over-thinks at the profile's effort.
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
-def step_effort(model: str) -> str:
+def step_effort(model: str, profile: str = "default") -> str:
     """Pinned effort for a step model (exact name or a variant such as `-uncensored`), else '' = profile default."""
     m = (model or "").strip().lower()
-    for name, effort in wf_setting("step_effort", {}).items():
+    for name, effort in wf_setting("step_effort", {}, profile).items():
         name, effort = str(name).strip().lower(), str(effort).strip().lower()
         if not name or effort not in EFFORTS:
             continue
@@ -967,12 +1011,12 @@ def step_effort(model: str) -> str:
     return ""
 
 
-def split_who(who: str) -> tuple[str, str]:
+def split_who(who: str, profile: str = "default") -> tuple[str, str]:
     """'provider/model' -> (provider, model); the profile default uses the profile's own model. A Claude Code
     step's session only launches Claude Code CLI and relays its result, so it can run on any model: the
     claude_code_host setting ('provider/model'), else the profile's default."""
     if who == CLAUDE_CODE:
-        who = wf_setting("claude_code_host", "").strip() or DEFAULT_MODEL
+        who = wf_setting("claude_code_host", "", profile).strip() or DEFAULT_MODEL
     if who == DEFAULT_MODEL or "/" not in who:
         return "", ""
     provider, model = who.split("/", 1)
@@ -1038,6 +1082,7 @@ def route_provider(provider: str, profile: str = "default") -> str:
 # local_model_groups (model-name fragment -> group, for models that share one loaded model; first match wins, else
 # the model name is its own group), local_one_at_a_time (groups that take one request at a time), local_parallel
 # (requests at once on the loaded group), local_status_url (optional: JSON {"mode": <group>, "switching": bool}).
+# They describe one physical server, so they are machine-wide: read from the root home's config.yaml only.
 
 
 def local_cap(group: str) -> int:
@@ -1047,9 +1092,11 @@ def local_cap(group: str) -> int:
     return max(1, min(int(n), 16))
 
 
-def mac_mode(who: str) -> Optional[str]:
-    """The local server's model group a step needs, or None for a cloud/profile-default step."""
-    provider, model = split_who(who)
+def mac_mode(who: str, profile: str = "default") -> Optional[str]:
+    """The local server's model group a step needs, or None for a cloud/profile-default step. The step's own
+    profile decides who `who` is (a Claude Code step's host); the local-server settings describe one machine, so
+    they are read from the root home."""
+    provider, model = split_who(who, profile)
     local = [str(x).removeprefix("custom:") for x in wf_setting("local_providers", [])]
     if not provider or provider.removeprefix("custom:") not in local:
         return None
@@ -1417,15 +1464,15 @@ def build_prompt(run: dict, ex: dict) -> str:
     return head + notes + findings + claude + body
 
 
-def mac_rules() -> str:
+def mac_rules(profile: str = "default") -> str:
     """The owner's rendering rules for pictures/video steps: the media_skills to use (with their folders when the
     root home has them, since a profile may not) and the media_rules text."""
-    names = [str(n).strip() for n in wf_setting("media_skills", []) if str(n).strip()]
+    names = [str(n).strip() for n in wf_setting("media_skills", [], profile) if str(n).strip()]
     found = {}
     for n in names:
         hit = next(iter(sorted(profile_home("default").glob(f"skills/**/{n}/SKILL.md"))), None)
         found[n] = hit.parent if hit else None
-    rules = str(wf_setting("media_rules", "")).strip()
+    rules = str(wf_setting("media_rules", "", profile)).strip()
     if names:
         where = "; ".join(f"`{n}`: {found[n]}" if found[n] else f"`{n}`" for n in names)
         text = ("\nRENDERING RULES: make pictures and video through these skills - " + where + ". If skill_view can't "
@@ -1442,7 +1489,7 @@ def mac_rules() -> str:
 def media_body(run: dict, ex: dict) -> str:
     out = run["workspace"]
     if ex["kind"] in ("implement", "fix"):
-        return mac_rules() + _make_body(run, ex, out)
+        return mac_rules(step_profile(run)) + _make_body(run, ex, out)
     return _check_body(run, ex, out)
 
 
@@ -1540,7 +1587,7 @@ def new_run(template: dict, task: str, workspace: str, profile: str, origin_sess
     rid = "run-" + uuid.uuid4().hex[:10]
     mode = template.get("mode") or "code"
     if mode == "media" and not workspace:
-        folder = media_root() / rid                  # every pictures/video run gets its own output folder
+        folder = media_root(profile) / rid           # every pictures/video run gets its own output folder
         folder.mkdir(parents=True, exist_ok=True)
         workspace = str(folder)
     return {"id": rid, "name": template["name"], "template_id": template["id"],
@@ -1766,9 +1813,11 @@ class Runner:
                 if st["final"] is not None and quiet_for >= ORPHAN_SETTLE_S:
                     text = st["final"]
                     try:
-                        provider, model = split_who(ex["who"])
+                        provider, model = split_who(ex["who"], step_profile(run))
                         if model:
                             verify_runtime(step_profile(run), ex["session_id"], provider, model)
+                        else:
+                            verify_default(step_profile(run), ex["session_id"])
                         verdict, how = parse_result(ex["kind"], text, ex["who"])
                     except Exception as exc:
                         self._finish(run["id"], ex, error=str(exc)[:600])
@@ -1790,7 +1839,7 @@ class Runner:
         only, BLOCKED when unclear); a test or review is never guessed: it raises, so the step runs again (once,
         via the automatic retry)."""
         profile = step_profile(run)
-        provider, _ = split_who(ex["who"])
+        provider, _ = split_who(ex["who"], profile)
         if not (provider and is_custom(provider, profile)):
             extra = self.api.chat(profile, session, final_line_prompt(ex["kind"]), ex["who"], **_dl(deadline),
                                   **({"on_run": on_run} if on_run else {}))
@@ -1985,15 +2034,17 @@ class Runner:
 
     def note_mac_waits(self, ready: list, running: list, picked: list) -> None:
         """Say on each local-server step left waiting why (shown on the step and in notes), written only when it changes."""
+        prof = {e["id"]: step_profile(r) for r, e in list(running) + list(picked) + list(ready)}
+        md = lambda e: mac_mode(e["who"], prof.get(e["id"], "default"))   # noqa: E731
         started = {e["id"] for _, e in picked}
-        busy = [e for _, e in running if mac_mode(e["who"])] + [e for _, e in picked if mac_mode(e["who"])]
+        busy = [e for _, e in running if md(e)] + [e for _, e in picked if md(e)]
         rendering = any(r.get("mac_render") and e["kind"] in ("implement", "fix") for r, e in running)
         want = {}
         for run, e in ready:
-            if e["id"] in started or not mac_mode(e["who"]):
+            if e["id"] in started or not md(e):
                 continue
-            mine = mac_mode(e["who"])
-            others = [x for x in busy if mac_mode(x["who"]) != mine]
+            mine = md(e)
+            others = [x for x in busy if md(x) != mine]
             if rendering:
                 text = "waiting for the local model server: a render is using it"
             elif others:
@@ -2072,37 +2123,39 @@ class Runner:
         """Which ready steps to start now. Cloud steps up to CLOUD_PARALLEL; local-server steps only for the model
         the server has loaded (batched together), switching models only when nothing on it is running or waiting."""
         out = []
-        cloud_running = sum(1 for _, e in running if mac_mode(e["who"]) is None)
+        prof = {e["id"]: step_profile(r) for r, e in list(running) + list(ready)}
+        md = lambda e: mac_mode(e["who"], prof.get(e["id"], "default"))   # noqa: E731
+        cloud_running = sum(1 for _, e in running if md(e) is None)
         for item in sorted(ready, key=lambda t: t[1]["queued_at"]):
-            if mac_mode(item[1]["who"]) is None and cloud_running < CLOUD_PARALLEL:
+            if md(item[1]) is None and cloud_running < CLOUD_PARALLEL:
                 out.append(item)
                 cloud_running += 1
-        mac_ready = sorted([t for t in ready if mac_mode(t[1]["who"])], key=lambda t: t[1]["queued_at"])
+        mac_ready = sorted([t for t in ready if md(t[1])], key=lambda t: t[1]["queued_at"])
         # A render (a workflow marked "uses the local server to render") holds the server: its steps wait.
         rendering = any(r.get("mac_render") and e["kind"] in ("implement", "fix") for r, e in list(running) + out)
         if not mac_ready or rendering:
             return out
-        mac_running = [e for _, e in running if mac_mode(e["who"])]
-        modes_running = {mac_mode(e["who"]) for e in mac_running}
+        mac_running = [e for _, e in running if md(e)]
+        modes_running = {md(e) for e in mac_running}
         if modes_running:
             target = next(iter(modes_running))       # keep using what is already running
         else:
             loaded = self.loaded(self.gate_url())
-            have = {mac_mode(e["who"]) for _, e in mac_ready}
-            target = loaded if loaded in have else mac_mode(mac_ready[0][1]["who"])
+            have = {md(e) for _, e in mac_ready}
+            target = loaded if loaded in have else md(mac_ready[0][1])
         # Fairness: a step for another model that has waited MAC_SWITCH_AFTER_S stops new steps on this one, so the
         # running ones finish, the server switches, and two busy runs can't keep another model waiting forever.
-        other = next((t for t in mac_ready if mac_mode(t[1]["who"]) != target), None)
+        other = next((t for t in mac_ready if md(t[1]) != target), None)
         if other and now() - other[1]["queued_at"] >= MAC_SWITCH_AFTER_S:
             if modes_running:
                 return out                           # drain: start nothing more on the server until it can switch
-            target = mac_mode(other[1]["who"])
+            target = md(other[1])
         cap = local_cap(target)
-        slots = cap - sum(1 for e in mac_running if mac_mode(e["who"]) == target)
+        slots = cap - sum(1 for e in mac_running if md(e) == target)
         for item in mac_ready:
             if slots <= 0:
                 break
-            if mac_mode(item[1]["who"]) == target:
+            if md(item[1]) == target:
                 out.append(item)
                 slots -= 1
         return out
@@ -2292,7 +2345,7 @@ class Runner:
                     e.update(status="failed", error=msg, ended_at=now())       # keeps prev_run: "continue" waits again
                     return
                 started = turns_started(e)
-                provider, _ = split_who(e["who"])
+                provider, _ = split_who(e["who"], step_profile(r))
                 if (started and session and transient_turn_error(msg) and not e.get("same_session_tried")
                         and not (provider and is_custom(provider, step_profile(r)))):
                     # Like Hermes' own /chat recovery: a cloud step's turn cut off by a transient failure carries on
@@ -5145,7 +5198,7 @@ def health(store: Store, gate: Optional[dict], api_ready: bool, t: Optional[floa
     runs = store.all("runs")
     active = [r for r in runs if r["status"] in ("running", "needs-you", "paused")]
     running = [r for r in active if r["status"] == "running"]
-    uses_mac = any(mac_mode(e["who"]) is not None
+    uses_mac = any(mac_mode(e["who"], step_profile(r)) is not None
                    for r in active for e in r["executions"] if e["status"] in ("ready", "running"))
     if not api_ready:
         add("problem", "The Hermes API server is off, so runs can't start their steps.")

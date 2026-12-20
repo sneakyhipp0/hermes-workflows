@@ -79,12 +79,13 @@ follow-on workflow (for example: make keyframe options, you pick, then render).
 ## Settings
 
 Change these on Desktop's **Plugins** page (Workflows → Settings) or with `hermes plugins config workflows`. All are
-optional.
+optional. A named profile's own value wins over the root profile's, except the `local_*` settings: they describe one
+physical server, so they are read from the root profile only.
 
 | Setting | What it does |
 |---|---|
 | `claude_code_host` | `provider/model` of the session that drives Claude Code CLI in "Claude Code" steps. It only launches Claude Code and relays its result, so a small or local model is enough. Empty: the profile's default. |
-| `block_fallback` | On: steps on a custom provider or the profile default refuse to start when the profile has a fallback model configured. Off (default): they run, and a step that another model answered is still refused afterwards. |
+| `block_fallback` | On: steps on a custom provider or the profile default refuse to start when the profile has a fallback model configured. Off (default): they run, and a step that another model answered (in any turn) is refused afterwards. |
 | `step_effort` | Model name → reasoning effort for steps on that model, e.g. `{"my-local-model": "medium"}`. |
 | `local_providers` | Provider names served by a local model server that holds one model at a time. Their steps are batched by model. |
 | `local_parallel` | Steps at once on the local server's loaded model (default 4). |

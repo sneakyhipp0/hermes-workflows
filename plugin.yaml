@@ -53,6 +53,7 @@ config_schema:
     description: >-
       Provider names served by a local model server that holds one model at a time (a GPU box, a Mac). Their steps
       are batched by model so the server switches models as rarely as possible. Empty: all steps run as cloud steps.
+      The local_* settings are machine-wide: set them in the root profile.
   local_parallel:
     type: int
     default: 4

@@ -47,18 +47,24 @@ def test_without_settings_nothing_is_local_and_claude_code_runs_on_the_profile_d
 
 
 def test_the_fallback_rule_is_off_unless_turned_on(tmp_path, monkeypatch):
-    cfg = "fallback_providers:\n  - provider: openrouter\n    model: x\n"
+    cfg = "model:\n  default: main-model\n  provider: openrouter\nfallback_providers:\n  - provider: openrouter\n    model: x\n"
     mod = load(tmp_path, monkeypatch, cfg)
-    sent = []
+    sent, answered = [], ["main-model"]
     monkeypatch.setattr(mod.HermesAPI, "_chat_stream", lambda self, p, s, b, d=None, on_run=None:
                         sent.append(b) or {"status": "completed", "message": {"content": "ok"}})
+    monkeypatch.setattr(mod, "session_routes", lambda p, sid: [{"model": m, "provider": "openrouter", "base_url": ""}
+                                                                for m in answered])
     api = mod.HermesAPI()
     assert api.chat("default", "s1", "hi", mod.DEFAULT_MODEL) == "ok"     # runs: the rule is off
+    answered[:] = ["main-model", "x"]                                     # the fallback answered a turn
+    with pytest.raises(RuntimeError, match="fallback"):
+        api.chat("default", "s1", "hi", mod.DEFAULT_MODEL)
+    answered[:] = ["main-model"]
     (tmp_path / "config.yaml").write_text(cfg + "plugins:\n  entries:\n    workflows:\n      settings:\n"
                                           "        block_fallback: true\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="fallback"):
         api.chat("default", "s1", "hi", mod.DEFAULT_MODEL)
-    assert len(sent) == 1
+    assert len(sent) == 2
 
 
 def test_settings_come_from_config_yaml_profile_first_and_wrong_types_are_ignored(tmp_path, monkeypatch):
@@ -93,3 +99,29 @@ def test_media_rules_name_the_configured_skills_with_their_folders(tmp_path, mon
     (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
     rules = mod.mac_rules()
     assert f"`my-image`: {skill}" in rules and "`missing`" in rules and "Render on the studio box only." in rules
+
+
+def test_a_steps_own_profile_decides_its_claude_code_host_and_scheduling(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch, "plugins:\n  entries:\n    workflows:\n      settings:\n"
+                                      "        local_providers: [lab]\n")
+    named = tmp_path / "profiles" / "work"
+    named.mkdir(parents=True)
+    (named / "config.yaml").write_text("plugins:\n  entries:\n    workflows:\n      settings:\n"
+                                       "        claude_code_host: lab/small-1\n        media_folder: 'E:/work'\n"
+                                       "        local_providers: [ignored-here]\n", encoding="utf-8")
+    assert mod.mac_mode("claude-code", "work") == "small-1"      # its host runs on the local server
+    assert mod.mac_mode("claude-code") is None                   # the root profile has no host: profile default
+    assert mod.mac_mode("ignored-here/m", "work") is None         # local-server settings are machine-wide (root)
+    assert mod.media_root("work") == Path("E:/work")
+    run = {"profile": "work", "steps": []}
+    assert mod.step_profile(run) == "work" and mod.step_profile({}) == "default"
+
+
+def test_a_named_profile_without_its_own_model_does_not_borrow_the_roots(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch, "model:\n  default: root-model\n")
+    named = tmp_path / "profiles" / "work"
+    named.mkdir(parents=True)
+    (named / "config.yaml").write_text("agent:\n  reasoning_effort: low\n", encoding="utf-8")
+    assert mod.profile_default_model("default") == "root-model" and mod.profile_default_model("work") == ""
+    monkeypatch.setattr(mod, "session_routes", lambda p, sid: [{"model": "b", "provider": "x", "base_url": ""}] * 2)
+    mod.verify_default("work", "s1")                                     # one single model: accepted
