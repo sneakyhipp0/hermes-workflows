@@ -119,6 +119,12 @@ The tests use a fake Hermes API; no models are called. `tests/legacy_setup.py` i
 model server with a model-switching gate, Codex and Claude Code steps, pictures and video) so the scheduler and
 media paths stay covered.
 
+## Updates
+
+`hermes plugins update workflows` moves to the latest published version. To stay on a version you have checked,
+install an exact commit instead: `hermes plugins install sneakyhipp0/hermes-workflows --ref <40-character commit sha>` (every
+release is tagged; the tags page lists each one's commit).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
