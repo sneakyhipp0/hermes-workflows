@@ -314,8 +314,70 @@ function Runs({ ctx, templates, options, profile, session, apiReady }) {
   ] })] })
 }
 
-function Page({ ctx }) {
-  const profile = useValue(host.state.profile) || 'default'
+const gateJsx = h, gateJsxs = h
+// ---- Default-profile gate (same block in Site Studio, Provider limits and Workflows)
+// These pages need the default profile's copy of the plugin: Hermes answers 404 "Plugin not found" for a profile
+// without one. Opening the page from another profile starts a blank, unsaved draft chat in default (the sidebar's
+// per-profile "+") and comes straight back here; the previous chat stays in the sidebar.
+// The check follows where ctx.rest really goes (Desktop's api/plugins.ts): the focused chat's owner, else the
+// window's own profile. host.state.profile can name "default" while calls go to another profile (2026-12-22).
+const callProfileOf = (owner, windowProfile, shown) => (owner && owner.profile) || windowProfile || shown || 'default'
+const callProfile = () => callProfileOf(host.state.focusedSessionOwner?.get(), host.state.gatewayProfile?.get(), host.state.profile.get())
+function useCallProfile() {
+  const shown = useValue(host.state.profile)
+  const owner = useValue(host.state.focusedSessionOwner || host.state.profile)
+  const windowProfile = useValue(host.state.gatewayProfile || host.state.profile)
+  return callProfileOf(typeof owner === 'object' ? owner : null, windowProfile, shown)
+}
+const SWITCH_GUARD_MS = 15000          // one automatic try per click; a switch that didn't take shows the button
+let lastSwitch = 0
+let cameFrom = null                    // the profile the page was opened from, until the page is left
+
+function DefaultProfileGate({ name, path, children }) {
+  const profile = useCallProfile()
+  const [state, setState] = useState('idle')          // idle | switching | failed
+  async function toDefault() {
+    if (typeof host.newChat !== 'function') { setState('failed'); return }
+    lastSwitch = Date.now()
+    cameFrom = profile
+    setState('switching')
+    try {
+      // newChat waits for the app to serve the draft; come back here even if that never reports
+      await Promise.race([host.newChat('default'), new Promise(done => setTimeout(done, 5000))])
+      host.navigate(path)
+    } catch (e) { setState('failed') }
+  }
+  useEffect(() => {
+    if (profile === 'default') { if (state !== 'idle') setState('idle'); return }
+    if (state === 'idle') {
+      if (Date.now() - lastSwitch < SWITCH_GUARD_MS) setState('failed')
+      else toDefault()
+      return
+    }
+    if (state === 'failed') { cameFrom = null; return }
+    const t = setTimeout(() => setState('failed'), 10000)
+    return () => clearTimeout(t)
+  }, [profile, state])
+  if (profile === 'default') return gateJsx(InDefault, { children: children(cameFrom) })
+  return gateJsx('div', { className: 'flex h-full items-center justify-center p-8', children:
+    gateJsx('div', { className: 'max-w-md space-y-3 text-center', children: state !== 'failed'
+      ? gateJsx('p', { role: 'status', className: 'text-sm text-(--ui-text-secondary)', children: `Opening ${name} in the default profile…` })
+      : gateJsxs(Fragment, { children: [
+        gateJsx('p', { className: 'text-sm font-semibold', children: `${name} runs in the default profile` }, 't'),
+        gateJsx('p', { className: 'text-sm text-(--ui-text-secondary)', children: `Hermes is using the "${profile}" profile, so ${name} can't load here. Switching opens a new chat in the default profile; your current chat stays in the sidebar.` }, 'p'),
+        gateJsx(Button, { size: 'sm', onClick: toDefault, children: `Switch to default and open ${name}` }, 'b')
+      ] }) }) })
+}
+
+// The page itself, once calls reach the default profile. Leaving it forgets the profile it was opened from.
+function InDefault({ children }) {
+  useEffect(() => () => { cameFrom = null }, [])
+  return children
+}
+
+// `from`: the profile the page was opened from, so its own default workflow stays editable here.
+function Page({ ctx, from }) {
+  const profile = from || 'default'
   const session = useValue(host.state.focusedStoredSessionId)
   const [tab, setTab] = useState('runs')
   const status = useQuery({ queryKey: [ID, 'status'], queryFn: () => ctx.rest('/status'), refetchInterval: 15000, retry: false })
@@ -544,7 +606,7 @@ export default {
     const stopCarry = watchCarry(ctx)
     if (ctx.onDispose) ctx.onDispose(stopCarry)
     ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Workflows', codicon: 'git-pull-request' } })
-    ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => h(Page, { ctx }) })
+    ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => h(DefaultProfileGate, { name: 'Workflows', path: PATH, children: from => h(Page, { ctx, from }) }) })
     ctx.register({ id: 'open', area: PALETTE_AREA, data: { label: 'Open Workflows', onSelect: () => host.navigate(PATH) } })
   }
 }
