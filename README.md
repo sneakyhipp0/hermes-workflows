@@ -6,6 +6,8 @@ background, and get told in your chat when it is done or needs you.
 - **A Workflows page in Hermes Desktop** to make and edit workflows and watch runs: each step's live session, its
   report and verdict, pause / resume / stop, retry a step with another model, change who does a step for the rest
   of a run.
+- **Step instructions.** Each step has an optional box for extra directions (up to 4,000 characters). They go to
+  whoever does that step with the task; the first step's also go to whoever makes the fixes.
 - **Sessions start the runs.** Ask a chat to "use Build & Review for this", pick a workflow in the message box's
   Workflow menu (next to the model), or set a default for the profile. The agent hands the task over with the
   `workflow_start` tool and carries on with you.
@@ -72,6 +74,7 @@ different model (or Claude Code) to review.
 | **Build & Review** | Implement, run tests, one required review; up to 3 fix rounds |
 | **Quick Fix** | Implement, run tests, one review; 1 fix round |
 | **Build & Two Reviews** | Implement, run tests, a required review and an advice-only second opinion; 2 fix rounds |
+| **Fast Build** | Implement the whole job, a script runs the tests (no AI), one review with a 20-minute limit; 1 fix round, then only the fix is checked again |
 
 Make your own with **New workflow**. A pictures-and-video workflow can pause for your approval and then start a
 follow-on workflow (for example: make keyframe options, you pick, then render).
@@ -84,17 +87,51 @@ physical server, so they are read from the root profile only.
 
 | Setting | What it does |
 |---|---|
-| `claude_code_host` | `provider/model` of the session that drives Claude Code CLI in "Claude Code" steps. It only launches Claude Code and relays its result, so a small or local model is enough. Empty: the profile's default. |
+| `claude_code_host` | `provider/model` of the session that drives Claude Code CLI in "Claude Code" steps. It only launches Claude Code and relays its result, so a small or local model is enough. While another local model reviews beside it, that model drives it instead, so both reviews run at once. Empty: the profile's default. |
 | `block_fallback` | On: steps on a custom provider or the profile default refuse to start when the profile has a fallback model configured. Off (default): they run, and a step that another model answered (in any turn) is refused afterwards. |
 | `step_effort` | Model name → reasoning effort for steps on that model, e.g. `{"my-local-model": "medium"}`. |
 | `local_providers` | Provider names served by a local model server that holds one model at a time. Their steps are batched by model. |
 | `local_parallel` | Steps at once on the local server's loaded model (default 4). |
 | `local_model_groups` | Model-name fragment → group, for models the server serves as one loaded model, e.g. `{"qwen": "qwen"}`. |
 | `local_one_at_a_time` | Groups the server takes one request at a time. |
-| `local_status_url` | Optional address that answers `{"mode": "<loaded group>", "switching": false}`, so Workflows starts steps for the model already loaded and shows switching problems. |
+| `local_status_url` | Optional address that answers `{"mode": "<loaded group>", "switching": false}`, so Workflows starts steps for the model already loaded and shows switching problems. If the address ends in `/gate/status`, Workflows also posts `{"active": true, "label": "<run>"}` to `/gate/coding` beside it while a coding run works, so a server with a video queue can keep waiting videos behind coding. |
 | `media_folder` | Where pictures/video runs keep their files (default `Videos/Hermes Workflows`). |
 | `media_skills` | Image/video skill names pictures-and-video steps must use. Empty: whatever the profile has. |
 | `media_rules` | Your own rules added to every pictures/video step, e.g. "Render on the studio PC only." |
+
+## Kanban cards
+
+Turn on **Workflows on Kanban cards** in the plugin's settings, then use **New Kanban card** on the Workflows page (or
+create a card from anywhere with the assignee `workflow-<workflow id>`). The workflow takes the card when it is Ready
+and adds a comment after each stage. A card that needs you waits in Review: comment "approve", "continue" or what to
+change, then move it to Ready, and the same run carries on. One such card runs at a time, never two runs in one folder,
+and `hermes pause` holds them. While one is Running it counts towards Kanban's own `max_in_progress`.
+
+**Standby.** Standard Hermes has no `standby` column, and everything else works without it. On a Hermes that has one,
+moving a card there pauses its workflow: the step at work finishes and
+its result is kept, nothing new starts, and other cards may run. Move the card to Ready and the same run goes on from
+there, with what you commented meanwhile. Moving a Running card to any other column still ends its run.
+
+**Done when.** Give a coding card a list of checkable results, in the form or as lines under `DONE WHEN` in the card's
+text. Every round the reviewers mark each one pass, fail or not checked, with proof, and the card shows the score. Only a
+failed item, a broken limit or a real bug starts another fix round; smaller points are listed for you. An item that fails
+twice comes back to you early. When no reviewer confirmed an item, the card waits for you instead of going to Done.
+
+**Limits.** Each board can keep standing limits ("never touch the tablet") that every step of every workflow card there
+is told to follow. Edit them in the New Kanban card form. They are instructions, not a lock.
+
+**Prepare card.** Write a rough idea in the form and a model of your choice fills in the title, the task, the "Done when"
+list and what this card must leave alone. It may read the project folder and is told to change nothing (an instruction,
+not a lock). It also says when a decision is yours, or when the job looks too big for one card. Nothing starts until you
+press Create card. While a run uses the local model server, choose a cloud model for the draft.
+For pictures and video it adds visual detail to the idea (look, place, light, action, sound), puts what to look for at the
+end of the task, and lists what it chose itself so you can change it.
+
+Pictures/video workflows work on cards too. Each run has its own output folder; the files are attached to the card (and
+sent to your alerts chat) and you always look before it is Done. A pictures card can run beside a coding card. A card that
+renders video waits while coding work is going on; comment "now" to start it anyway. Once a video step
+runs, coding steps that need another local model wait for it, and the video no longer waits for them. A workflow in two parts stays on one
+card: comment "approve: <your picks>" to start the second part.
 
 ## How it works
 

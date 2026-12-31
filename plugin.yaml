@@ -1,5 +1,5 @@
 name: workflows
-version: 2.1.1
+version: 2.10.0
 kind: general
 description: Workflows - hand a task to a team of agents (build, test, review, fix) that run as real Hermes sessions
 author: sneakyhipp0
@@ -19,6 +19,26 @@ provides_tools:
 provides_hooks:
   - pre_llm_call
 config_schema:
+  kanban_cards:
+    type: bool
+    default: false
+    label: Workflows on Kanban cards
+    description: >-
+      Lets a workflow do a Kanban card: create the card on the Workflows page, or give it the assignee
+      workflow-<workflow id>. One such card runs at a time. A card that needs you waits in Review.
+  kanban_alerts_to:
+    type: str
+    default: ""
+    label: Where Kanban cards ask for you
+    description: >-
+      A `hermes send` target, e.g. telegram or telegram:<chat id>:<topic id>, that gets a message when such a card
+      needs you. Empty: no message (the question is always on the card).
+  kanban_board_profiles:
+    type: dict
+    default: {}
+    label: Profile for each Kanban board
+    description: >-
+      Board name -> profile whose memory and skills a card's workflow uses, when the card doesn't name one.
   claude_code_host:
     type: str
     default: ""

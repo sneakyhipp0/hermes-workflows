@@ -59,7 +59,15 @@ class FakeAPI:
         self.flags = getattr(self, "flags", {})
         self.flags.setdefault(sid, {}).update(flags)
 
+    relay = True          # a Claude Code review's scripted reply arrives as a real host relays it: between the markers
+
     def chat(self, profile, sid, message, who, deadline=None, **kw):
+        reply = self.answer(profile, sid, message, who)
+        if self.relay and "WHO DOES THIS STEP: Claude Code CLI" in message and "CLAUDE CODE OUTPUT BEGIN" not in reply:
+            return f"CLAUDE CODE OUTPUT BEGIN\n{reply}\nCLAUDE CODE OUTPUT END\n{reply.splitlines()[-1]}"
+        return reply
+
+    def answer(self, profile, sid, message, who):
         with self.lock:
             self.calls.append((sid, who, message))
             self.inflight[who] = self.inflight.get(who, 0) + 1
@@ -1338,6 +1346,85 @@ def test_mediajob_runs_detached_and_waits_in_slices(tmp_path):
                           capture_output=True, text=True, timeout=90).stdout
     assert "saved clip" in rest and "JOB FINISHED" in rest and "exit=0" in rest
     assert "rendering" not in rest or "rendering" not in first                # each line is shown once
+
+
+def _render_script(tmp_path, can_resume=True):
+    """A stand-in for a render script: starts "render job" once, then only follows it when run again."""
+    script = tmp_path / "render.py"
+    script.write_text(
+        "import os, sys, time\n"
+        "here = os.path.dirname(os.path.abspath(__file__))\n"
+        "again = os.environ.get('MEDIAJOB_RESUME')\n"
+        "open(os.path.join(here, 'followed' if again else 'submitted'), 'a').write((again or 'new') + '\\n')\n"
+        "if again:\n    print('collected ' + again); sys.exit(0)\n"
+        "print('[clip] started on the Mac (1 clip(s), job 20261225-085805-dd7fe2)', flush=True)\n"
+        + ("print('MEDIAJOB-CAN-RESUME 20261225-085805-dd7fe2', flush=True)\n" if can_resume else "")
+        + "open(os.path.join(here, 'child'), 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n", encoding="utf-8")
+    return script
+
+
+def _start_and_kill(tmp_path, can_resume=True):
+    import os
+    import signal
+    import subprocess
+    job = Path(__file__).resolve().parents[1] / "media" / "mediajob.py"
+    script, folder = _render_script(tmp_path, can_resume), tmp_path / "out"
+    out = subprocess.run([sys.executable, str(job), "start", "--dir", str(folder), "--", sys.executable, str(script)],
+                         capture_output=True, text=True, timeout=60).stdout
+    jid, d = out.split()[2], folder / "_jobs"
+    end = time.time() + 30
+    while time.time() < end and not ((tmp_path / "child").exists() and (d / f"{jid}.pid").exists()
+                                     and (tmp_path / "child").read_text()):
+        time.sleep(0.1)
+    for f in (d / f"{jid}.pid", tmp_path / "child"):             # the watcher first, so it records no exit code
+        os.kill(int(f.read_text()), signal.SIGTERM)
+    wait = [sys.executable, str(job), "wait", "--dir", str(folder), "--job", jid, "--max", "40"]
+    return wait, d, jid
+
+
+def test_a_job_whose_process_died_is_followed_again_and_never_submitted_twice(tmp_path):
+    import subprocess
+    wait, d, jid = _start_and_kill(tmp_path)
+    both = [subprocess.Popen(wait, stdout=subprocess.PIPE, text=True) for _ in range(2)]      # two waiters at once
+    outs = [p.communicate(timeout=60)[0] for p in both]
+    assert all("JOB FINISHED" in o and "exit=0" in o and "JOB LOST" not in o for o in outs), outs
+    assert any("collected 20261225-085805-dd7fe2" in o for o in outs)
+    assert (tmp_path / "submitted").read_text() == "new\n"
+    assert (tmp_path / "followed").read_text() == "20261225-085805-dd7fe2\n"
+    assert not (d / f"{jid}.lost").exists()
+
+
+def test_a_command_that_cannot_reconnect_is_still_reported_lost(tmp_path):
+    import subprocess
+    wait, d, jid = _start_and_kill(tmp_path, can_resume=False)
+    r = subprocess.run(wait, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 3 and "JOB LOST" in r.stdout and (d / f"{jid}.lost").exists()
+    assert not (tmp_path / "followed").exists() and (tmp_path / "submitted").read_text() == "new\n"
+
+
+def test_a_job_that_keeps_dying_is_given_up(tmp_path, monkeypatch):
+    job = Path(__file__).resolve().parents[1] / "media" / "mediajob.py"
+    spec = importlib.util.spec_from_file_location("mediajob_give_up", job)
+    mj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mj)
+    d, runs = mj.jobs_dir(str(tmp_path)), []
+    (d / "j.log").write_text("MEDIAJOB-CAN-RESUME 20261225-085805-dd7fe2\n", encoding="utf-8")
+    monkeypatch.setattr(mj, "launch", lambda f, j, r="": runs.append(r) or (d / "j.runner").write_text(str(100 + len(runs))))
+    (d / "j.runner").write_text("100")
+    assert [bool(mj.pick_up(str(tmp_path), "j")) for _ in range(5)] == [True, True, True, False, False]
+    assert runs == ["20261225-085805-dd7fe2"] * 3
+    (d / "j.log").write_text("MEDIAJOB-CAN-RESUME 20261225-085805-dd7fe2\nMEDIAJOB-CAN-RESUME 20261225-090000-aaaaaa\n",
+                             encoding="utf-8")
+    for f in d.glob("j.resume-*"):
+        f.unlink()
+    assert mj.pick_up(str(tmp_path), "j") == ""                 # two renders: which one is not clear
+
+
+def test_media_steps_are_told_not_to_change_shared_tools(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    text = mod.job_help("C:/out")
+    assert "never edit, patch or replace skill files" in text and "STATUS: BLOCKED" in text
 
 
 # ---------------------------------------------------------------- Astra round 9 fixes
@@ -3163,12 +3250,95 @@ def test_claude_code_verdict_comes_from_its_own_pasted_output_not_the_host(tmp_p
     assert mod.parse_result("review", block("CHANGES_REQUIRED") + host_pass, cc) == ("CHANGES_REQUIRED", "ok")
     assert mod.parse_result("review", block("PASS") + "VERDICT: PASS", cc) == ("PASS", "ok")
     assert mod.parse_result("review", f"{mod.CC_BEGIN}\nno verdict here\n{mod.CC_END}\nVERDICT: PASS", cc)[1] == "no-verdict"
-    assert mod.parse_result("review", "old style relay\nVERDICT: PASS", cc) == ("PASS", "ok")    # no block: last line
+    # No pasted output: Claude Code never answered, so no verdict of the host's counts, for or against.
+    assert mod.parse_result("review", "my own review\nVERDICT: PASS", cc) == ("CHANGES_REQUIRED", "no-claude")
+    assert mod.parse_result("review", "my own review\nVERDICT: CHANGES_REQUIRED", cc)[1] == "no-claude"
     # Other reviewers are unaffected by a pasted block.
     assert mod.parse_result("review", block("CHANGES_REQUIRED") + "VERDICT: PASS", "a/b") == ("PASS", "ok")
     assert mod.CC_BEGIN in mod.build_prompt(mod.new_run(preset(mod, "mac-qwen-development"), "t", "", "default", ""),
                                              {"kind": "review", "who": cc, "title": "Claude Code review", "round": 0,
                                               "notes": "", "required": True})
+
+
+def _cc_block(mod, verdict):
+    return f"{mod.CC_BEGIN}\nLooked at it.\nVERDICT: {verdict}\n{mod.CC_END}\nVERDICT: {verdict}"
+
+
+def _cc_execs(r):
+    return [e for e in r["executions"] if e["title"] == "Claude Code review"]
+
+
+def test_a_review_the_host_wrote_itself_runs_again_in_a_fresh_session(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "is_custom", lambda provider, profile: True)
+    monkeypatch.setattr(mod, "runs_on", lambda run, ex: "mac/host" if ex["who"] == mod.CLAUDE_CODE else ex["who"])
+    seen = []
+
+    def host(msg):
+        seen.append(msg)
+        return "My own review: a bug.\nVERDICT: CHANGES_REQUIRED" if len(seen) == 1 else _cc_block(mod, "PASS")
+    api = FakeAPI([("Claude Code review", host)]); api.relay = False
+    store, runner = make(mod, tmp_path, api)
+    r = run_until(mod, store, runner, start(mod, store, preset(mod, "mac-qwen-development")))
+    assert r["status"] == "done" and r["round"] == 0                       # the host's own verdict started no fix round
+    assert len(seen) == 2 and _cc_execs(r)[0]["verdict"] == "PASS"
+    assert "never started" in seen[1] and "never started" not in seen[0]
+    assert "WHAT THE EARLIER ATTEMPT DID" not in seen[1]                   # its own review is not handed on
+    assert len({sid for sid, _w, m in api.calls if m in seen}) == 2
+
+
+def test_the_claude_code_instruction_stands_above_a_long_task(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    run = mod.new_run(preset(mod, "mac-qwen-development"), "long task " * 2000, "C:/proj", "default", "")
+    s = {"kind": "review", "title": "Claude Code review", "round": 0, "notes": "", "required": True}
+    top = mod.build_prompt(run, {**s, "who": mod.CLAUDE_CODE})[:1500]        # what survives Hermes' condensing
+    assert "WHO DOES THIS STEP: Claude Code CLI" in top and mod.CC_BEGIN in top and mod.CC_END in top
+    assert "WHO DOES THIS STEP" not in mod.build_prompt(run, {**s, "who": "mac/host"})
+
+
+def test_a_host_that_never_starts_claude_code_needs_the_owner(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "is_custom", lambda provider, profile: True)
+    monkeypatch.setattr(mod, "runs_on", lambda run, ex: "mac/host" if ex["who"] == mod.CLAUDE_CODE else ex["who"])
+    api = FakeAPI([("Claude Code review", "All good, I checked it.\nVERDICT: PASS")]); api.relay = False
+    store, runner = make(mod, tmp_path, api)
+    r = run_until(mod, store, runner, start(mod, store, preset(mod, "mac-qwen-development")))
+    e = _cc_execs(r)[0]
+    assert r["status"] == "needs-you" and e["status"] == "failed" and not e.get("verdict")
+    assert "Claude Code did not do this review" in e["error"]
+
+
+@pytest.mark.parametrize("second,status", [("block", "done"), ("again", "needs-you")])
+def test_a_cloud_host_is_asked_in_its_own_session_to_start_claude_code(tmp_path, monkeypatch, second, status):
+    mod = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "is_custom", lambda provider, profile: False)
+
+    def host(msg):
+        if "has no output from Claude Code" in msg and second == "block":
+            return _cc_block(mod, "PASS")
+        return "I reviewed it myself.\nVERDICT: PASS"
+    api = FakeAPI([("Claude Code review", host)]); api.relay = False
+    store, runner = make(mod, tmp_path, api)
+    r = run_until(mod, store, runner, start(mod, store, preset(mod, "mac-qwen-development")))
+    assert r["status"] == status
+    asked = [sid for sid, _w, m in api.calls if "has no output from Claude Code" in m]
+    assert asked and any(sid == asked[0] and "WHO DOES THIS STEP" in m for sid, _w, m in api.calls)
+    if second == "again":
+        assert not _cc_execs(r)[0].get("verdict")
+
+
+def test_a_collected_review_without_claude_code_is_never_recorded(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    store, runner = make(mod, tmp_path, FakeAPI([]))
+    run = mod.new_run(preset(mod, "mac-qwen-development"), "t", "C:/proj", "default", "")
+    ex = mod.add_exec(run, "review", mod.CLAUDE_CODE, "Claude Code review", True)
+    ex.update(status="running", session_id="s1", runner=runner.owner, attempt="a1")
+    store.put("runs", run)
+    text = "mine\nVERDICT: PASS"
+    verdict, how = mod.parse_result("review", text, mod.CLAUDE_CODE)
+    runner._finish(run["id"], ex, verdict=verdict, text=text, how=how, ended=True)
+    e = next(x for x in store.get("runs", run["id"])["executions"] if x["id"] == ex["id"])
+    assert e["status"] == "failed" and not e.get("verdict") and "Claude Code did not do" in e["error"]
 
 
 def _chat_row(tmp_path, profile, sid):
@@ -4614,7 +4784,7 @@ def test_a_verdict_followed_by_a_trailing_data_block_is_read(tmp_path, monkeypat
     assert mod.parse_result("review", f"VERDICT: PASS\n{fence}\nx\rVERDICT: CHANGES_REQUIRED\n{fence}", "a/b")[1] == "no-verdict"
     assert mod.parse_result("implement", f"STATUS: DONE\n{fence}\nx\rSTATUS: BLOCKED\n{fence}", "a/b")[1] == "no-status"
     # ...and a Claude Code review with no pasted block never passes on the host's line past a data block.
-    assert mod.parse_result("review", f"host relay\nVERDICT: PASS\n{data}", cc)[1] == "no-verdict"
+    assert mod.parse_result("review", f"host relay\nVERDICT: PASS\n{data}", cc)[1] == "no-claude"
     # ...and long malformed input stays fast.
     import time as _t
     t0 = _t.time()
@@ -4625,3 +4795,156 @@ def test_a_verdict_followed_by_a_trailing_data_block_is_read(tmp_path, monkeypat
     prompt = mod.build_prompt(run, {"kind": "review", "who": cc, "title": "Claude Code review", "round": 0,
                                     "notes": "", "required": True})
     assert "VERY LAST line of its output is its verdict" in prompt
+
+
+# ---- Step instructions (the editor's box over a step's notes, 2026-12-23)
+
+def test_step_instructions_are_saved_with_their_step_and_reach_its_agent_and_the_fixer(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    body = {"name": "N", "fixer": "profile-default", "max_rounds": 1, "steps": [
+        {"kind": "review", "who": "profile-default", "notes": "Look hard at payments."},
+        {"kind": "test", "who": "profile-default"},
+        {"kind": "implement", "who": "profile-default", "notes": "Leave the login page alone."}]}
+    t = mod.clean_template(body)
+    assert [(s["kind"], s["notes"]) for s in t["steps"]] == [
+        ("implement", "Leave the login page alone."), ("test", ""), ("review", "Look hard at payments.")]
+    run = {"id": "run-1", "name": "N", "mode": "code", "workspace": str(tmp_path), "task": "T", "round": 0,
+           "steps": t["steps"], "executions": []}
+    for s in t["steps"]:
+        text = mod.build_prompt(run, {**s, "round": 0})
+        assert (f"STEP NOTES:\n{s['notes']}\n" in text) if s["notes"] else ("STEP NOTES" not in text)
+        cc = mod.build_prompt(run, {**s, "round": 0, "who": mod.CLAUDE_CODE})
+        assert ("Put the STEP NOTES above in the brief" in cc) == bool(s["notes"])      # the host must pass them on
+        assert "Put the STEP NOTES above" not in text                                   # other steps read them directly
+    assert mod.create_notes(run) == "Leave the login page alone."
+    cleared = mod.clean_template({**t, "steps": [{**s, "notes": ""} for s in t["steps"]]}, t)
+    assert not any(s["notes"] for s in cleared["steps"])
+    js = (SRC.parents[1] / "desktop" / "plugin.js").read_text(encoding="utf-8")
+    assert "const NOTES_MAX = 4000" in js and len(mod.clean_template(
+        {**body, "steps": [{**body["steps"][2], "notes": "x" * 5000}]})["steps"][0]["notes"]) == 4000
+
+
+# ---- A local reviewer beside Claude Code hosts its session, so both run at once (2026-12-23)
+
+NANO, QWEN = "mac-qwen/Mistral-5-Nano", "mac-qwen/qwen3.8-flash-next"
+
+
+def _review_run(*steps, **kw):
+    return {"id": "run-1", "profile": "default", "status": "running", "executions": [
+        {"id": f"e{i}", "kind": "review", "who": w, "round": 0, "status": s, "queued_at": i + 1.0, "title": w}
+        for i, (w, s) in enumerate(steps)], **kw}
+
+
+def test_claude_code_is_hosted_by_the_local_reviewer_beside_it(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    on = lambda *steps: mod.runs_on(r := _review_run(*steps), r["executions"][0])   # noqa: E731
+    cc = "claude-code"
+    assert on((cc, "ready"), (NANO, "ready")) == NANO and on((cc, "ready"), (NANO, "running")) == NANO
+    assert on((cc, "ready")) == cc                                              # alone: its usual host
+    assert on((cc, "ready"), (NANO, "done")) == cc and on((cc, "ready"), (NANO, "held")) == cc
+    assert on((cc, "ready"), (QWEN, "ready")) == cc                             # already shares its usual host's model
+    assert on((cc, "ready"), (NANO, "ready"), (QWEN, "ready")) == cc
+    assert on((cc, "ready"), ("openai-codex/gpt-6-astra-900k", "ready")) == cc   # cloud: no conflict
+    assert on((cc, "ready"), ("mac-qwen/DeepSeek-V4.1-Flash", "ready")) == cc    # serves one request at a time
+    assert on((NANO, "ready"), (cc, "ready")) == NANO
+    r = _review_run((cc, "running"), (NANO, "ready"))
+    assert mod.runs_on(r, r["executions"][0]) == cc                             # already started: never changes host
+    r["executions"][0].update(status="ready", resume_session="s", host=NANO)
+    r["executions"][1]["status"] = "done"
+    assert mod.runs_on(r, r["executions"][0]) == NANO                           # carries on in the same session
+    r["executions"][0]["resume_session"] = None
+    assert mod.runs_on(r, r["executions"][0]) == cc                             # a fresh attempt chooses again
+    r = _review_run((cc, "ready"), (NANO, "ready"))
+    r["executions"][1]["round"] = 1
+    assert mod.runs_on(r, r["executions"][0]) == cc
+
+
+def test_claude_code_and_a_local_reviewer_run_at_the_same_time(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    api = FakeAPI([], delay=0.4)
+    store, runner = make(mod, tmp_path, api)
+    review = lambda who, title: {"kind": "review", "who": who, "title": title, "required": True}   # noqa: E731
+    t = mod.clean_template({"name": "Pair", "fixer": QWEN, "max_rounds": 1, "steps": [
+        {"kind": "implement", "who": QWEN}, review("claude-code", "CC"), review(NANO, "Mistral")]})
+    done = run_until(mod, store, runner, start(mod, store, t))
+    cc, nano = [e for e in done["executions"] if e["kind"] == "review"]
+    assert cc["who"] == "claude-code" and cc["host"] == NANO and nano["host"] is None
+    assert max(cc["started_at"], nano["started_at"]) < min(cc["ended_at"], nano["ended_at"])      # side by side
+    assert api.peak[NANO] == 2
+    assert any("Do this step with Claude Code" in m for _, who, m in api.calls if who == NANO)
+
+
+# ---- coding goes before waiting videos on a server with its own video queue
+
+def test_a_render_that_only_waits_in_the_servers_queue_does_not_hold_coding_steps(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    store, runner = make(mod, tmp_path, FakeAPI([]), loaded="qwen")
+    code, video = {"id": "c", "mac_render": False}, {"id": "v", "mac_render": True}
+    render = [(video, {**_mex("m", "openai-codex/gpt-6", "implement"), "status": "running"})]
+    step = [(code, _mex("q", "mac-qwen/qwen3.8-flash-next", "implement"))]
+    assert runner.pick(step, render) == []                       # any other server: a render holds it, as before
+    runner.video_queue = True
+    assert [e["id"] for _, e in runner.pick(step, render)] == ["q"]
+    for mode in ("video", None):                                 # it is rendering, or can't say
+        runner.loaded = lambda url, mode=mode: mode
+        assert runner.pick(step, render) == []
+
+
+def test_coding_work_is_reported_only_while_a_coding_run_can_work(tmp_path, monkeypatch):
+    mod = load(tmp_path, monkeypatch)
+    store, runner = make(mod, tmp_path, FakeAPI([]), loaded="qwen")
+    runs = []
+    monkeypatch.setattr(store, "all", lambda kind: runs)
+    ex = lambda status, **k: {**_mex("x", "claude-code"), "status": status, **k}      # noqa: E731
+    run = lambda *e, **k: {"id": "r", "name": "Loop", "status": "running", "mode": "code", "executions": list(e), **k}  # noqa: E731
+    cases = [(run(ex("running")), "Loop"), (run(ex("ready")), "Loop"), (run(ex("done")), None),
+             (run(ex("ready", not_before=mod.now() + 99)), None), (run(ex("running"), mode="media"), None),
+             (run(ex("ready"), status="needs-you"), None)]
+    for r, want in cases:
+        runs[:] = [r]
+        assert runner.coding_label() == want, r
+
+    class Cards:
+        def paused(self):
+            return True
+    runner.cards = Cards()
+    runs[:] = [run(ex("ready"), card={"task": "t"})]
+    assert runner.coding_label() is None                         # held by `hermes pause`
+    runs[:] = [run(ex("running"), card={"task": "t"})]
+    assert runner.coding_label() == "Loop"                       # its running step still finishes
+
+
+def test_the_coding_report_reaches_a_queueing_server_and_leaves_others_alone(tmp_path, monkeypatch):
+    import http.server
+    import json
+    mod = load(tmp_path, monkeypatch)
+    got, code = [], [200]
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(code[0])
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    store, runner = make(mod, tmp_path, FakeAPI([]), loaded="qwen")
+    runner.gate_url = lambda: base + "/gate/status"
+    monkeypatch.setattr(runner, "coding_label", lambda: "Loop")
+
+    def again():
+        runner.coding_round()
+        runner.coding_thread.join(5)
+    again()
+    assert got == [("/gate/coding", {"active": True, "label": "Loop"})] and runner.video_queue
+    again()
+    assert len(got) == 1                                         # not before it is due
+    runner.coding_at, code[0] = 0.0, 404
+    again()
+    assert len(got) == 2 and not runner.video_queue and runner.coding_at > mod.now() + 300
+    assert not mod.report_coding(base + "/status", "Loop") and not mod.report_coding(None, "Loop") and len(got) == 2
+    srv.shutdown()

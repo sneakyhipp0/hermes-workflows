@@ -26,9 +26,9 @@ def test_fresh_store_gets_generic_presets_that_use_the_profile_default(tmp_path,
     store = mod.Store(tmp_path / "wf.sqlite")
     mod.seed_presets(store)
     names = sorted(t["name"] for t in store.all("templates"))
-    assert names == ["Build & Review", "Build & Two Reviews", "Quick Fix"]
+    assert names == ["Build & Review", "Build & Two Reviews", "Fast Build", "Quick Fix"]
     for t in store.all("templates"):
-        assert {s["who"] for s in t["steps"]} == {mod.DEFAULT_MODEL} and t["fixer"] == mod.DEFAULT_MODEL
+        assert {s["who"] for s in t["steps"]} - {"script"} == {mod.DEFAULT_MODEL} and t["fixer"] == mod.DEFAULT_MODEL
         assert t.get("mode", "code") == "code"
     text = repr(store.all("templates")).lower()
     for word in ("qwen", "deepseek", "codex", "mac", "astra"):

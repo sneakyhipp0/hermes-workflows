@@ -9,6 +9,13 @@ const KIND_LABELS = {
   media: { implement: 'Create', test: 'Check files', review: 'Look and judge' }
 }
 const KINDS = ['implement', 'test', 'review']
+const NOTES_MAX = 4000            // the server keeps this many characters of a step's instructions
+const NOTES_HINT = {
+  code: { implement: 'e.g. Follow the design in docs/plan.md. Do not change the login page.',
+    test: 'e.g. Also open the site at phone width and check the menu.', review: 'e.g. Pay most attention to how payments are handled.' },
+  media: { implement: 'e.g. Make two options of each picture, in warm evening light.',
+    test: 'e.g. Every picture must be at least 1920 pixels wide.', review: 'e.g. Check that hands, faces and any lettering look right.' }
+}
 const kindLabel = (mode, k) => (KIND_LABELS[mode] || KIND_LABELS.code)[k] || k
 const STATUS = {
   running: 'Running', paused: 'Paused', 'needs-you': 'Needs you', done: 'Done', stopped: 'Stopped',
@@ -28,6 +35,8 @@ const css = `.wf2{padding:24px;max-width:1200px;margin:auto;color:var(--ui-text-
 .wf2 .pill.running{border-color:var(--ui-accent);color:var(--ui-accent)}.wf2 .pill.needs-you,.wf2 .pill.failed,.wf2 .pill.approval{border-color:#d97706;color:#d97706}
 .wf2 .pill.done{border-color:#16a34a;color:#16a34a}.wf2 .sel{border-color:var(--ui-accent)}.wf2 .list button{width:100%;text-align:left}
 .wf2 .steprow{display:grid;grid-template-columns:130px minmax(0,1fr) 110px auto;gap:8px;align-items:center;margin:6px 0}
+.wf2 .step{padding:8px 0;border-bottom:1px solid var(--ui-stroke-secondary)}.wf2 .step .steprow{margin:0 0 6px}
+.wf2 .step textarea{min-height:38px;max-height:320px;field-sizing:content;resize:vertical}.wf2 li details{margin:2px 0 6px}
 .wf2 .exec{border-left:3px solid var(--ui-stroke-secondary);padding:6px 0 10px 12px;margin-left:4px}.wf2 .exec.running{border-color:var(--ui-accent)}
 .wf2 .exec.done{border-color:#16a34a}.wf2 .exec.failed,.wf2 .exec.bad{border-color:#d97706}.wf2 pre{white-space:pre-wrap;max-height:260px;overflow:auto;font-size:12px}
 .wf2 .notice{border-left:3px solid var(--ui-accent);padding:10px 14px;background:var(--ui-bg-secondary);margin:12px 0}
@@ -44,9 +53,10 @@ const pill = s => h('span', { className: 'pill ' + s, children: STATUS[s] || s }
 const errText = e => String((e && (e.detail || e.message)) || 'Request failed').replace(/^HTTP \d+:?\s*/, '')
 const ago = t => { const s = Math.round(Date.now() / 1000 - t); return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago` }
 
-function WhoSelect({ value, options, onChange, label }) {
+function WhoSelect({ value, options, onChange, label, kind }) {
   const groups = {}
-  for (const o of options) (groups[o.group] = groups[o.group] || []).push(o)
+  // The script can only run tests.
+  for (const o of options.filter(o => o.id !== 'script' || kind === 'test')) (groups[o.group] = groups[o.group] || []).push(o)
   const known = options.some(o => o.id === value)
   return h('select', {
     'aria-label': label || 'Who does it', value, onChange: e => onChange(e.target.value),
@@ -62,6 +72,18 @@ function labelFor(who, options) {
   return o ? (o.group && o.group !== 'Claude Code' && o.group !== 'Hermes' ? `${o.label} · ${o.group}` : o.label) : who
 }
 
+// What the owner wants the agent doing this step to know. Sent with the task each time the step runs.
+function StepInstructions({ step, mode, title, onChange }) {
+  const v = step.notes || ''
+  return h('div', { children: [
+    h('label', { children: ['Step instructions (optional)', h('textarea', { rows: v ? 5 : 1, value: v, maxLength: NOTES_MAX, 'aria-label': `Step instructions for ${title}`,
+      placeholder: step.who === 'script' ? 'The test command. Leave empty to find it in the project.' : (NOTES_HINT[mode] || NOTES_HINT.code)[step.kind], onChange: e => onChange(e.target.value) })] }),
+    v ? h('div', { className: 'row spread', style: { marginTop: 4 }, children: [
+      h('span', { className: 'muted', children: (step.kind === 'implement' ? 'Whoever makes the fixes follows these too. ' : '') + `${v.length.toLocaleString()} of ${NOTES_MAX.toLocaleString()} characters` }),
+      btn('Clear', () => onChange(''), { variant: 'ghost', 'aria-label': `Clear the instructions for ${title}` })] }) : null
+  ] })
+}
+
 function Editor({ ctx, initial, options, templates, onDone }) {
   const [t, setT] = useState(() => ({ mode: 'code', approve: false, next: '', mac_render: false, ...JSON.parse(JSON.stringify(initial)) }))
   const mode = t.mode || 'code'
@@ -75,8 +97,9 @@ function Editor({ ctx, initial, options, templates, onDone }) {
   async function save() {
     setBusy(true); setErr('')
     try {
-      const body = { name: t.name, description: t.description, steps: t.steps, fixer: t.fixer, max_rounds: Number(t.max_rounds),
-        mode, approve: !!t.approve, next: t.approve ? (t.next || null) : null, mac_render: !!t.mac_render, part_of: t.part_of || null }
+      const body = { name: t.name, description: t.description, steps: t.steps.map(s => ({ ...s, notes: (s.notes || '').trim() })), fixer: t.fixer, max_rounds: Number(t.max_rounds),
+        mode, approve: !!t.approve, next: t.approve ? (t.next || null) : null, mac_render: !!t.mac_render, part_of: t.part_of || null,
+        quick: mode === 'code' && !!t.quick, review_minutes: Number(t.review_minutes) || 20 }
       if (t.id && !t.isNew) await ctx.rest('/templates/' + t.id, { method: 'PUT', body })
       else await ctx.rest('/templates', { method: 'POST', body })
       onDone(true)
@@ -109,14 +132,14 @@ function Editor({ ctx, initial, options, templates, onDone }) {
       h('p', { children: mode === 'media'
         ? 'Order is fixed: Create first, then the file checks side by side, then the reviewers side by side (saving sorts them that way). The reviewer looks at every picture or video frame; if a required check or review fails, the fixer re-renders what was flagged and they run again. Advice-only steps never block.'
         : 'Order is fixed: Implement first, then all test steps side by side, then all reviews side by side (saving sorts them that way). If a required test fails or a required review asks for changes, the fixer corrects it and the tests and reviews run again. Advice-only steps never block.' }),
-      ...t.steps.map((s, i) => h('div', { className: 'steprow', children: [
-        h('select', { 'aria-label': 'What', value: s.kind, onChange: e => set(i, { kind: e.target.value, title: kindLabel(mode, e.target.value) }), children: KINDS.map(k => h('option', { value: k, children: kindLabel(mode, k) }, k)) }),
-        h(WhoSelect, { value: s.who, options, onChange: v => set(i, { who: v }) }),
+      ...t.steps.map((s, i) => h('div', { className: 'step', children: [h('div', { className: 'steprow', children: [
+        h('select', { 'aria-label': 'What', value: s.kind, onChange: e => set(i, { kind: e.target.value, title: kindLabel(mode, e.target.value), who: s.who === 'script' && e.target.value !== 'test' ? 'profile-default' : s.who }), children: KINDS.map(k => h('option', { value: k, children: kindLabel(mode, k) }, k)) }),
+        h(WhoSelect, { value: s.who, options, kind: mode === 'code' ? s.kind : '', onChange: v => set(i, { who: v }) }),
         s.kind === 'implement' ? h('span', { className: 'muted', children: 'Always' }) :
           h('label', { style: { flexDirection: 'row', alignItems: 'center' }, children: [h('input', { type: 'checkbox', checked: !!s.required, onChange: e => set(i, { required: e.target.checked }) }), s.required ? 'Must pass' : 'Advice only'] }),
         h('div', { className: 'row', children: [btn('↑', () => move(i, -1), { disabled: i === 0, 'aria-label': 'Move up' }), btn('↓', () => move(i, 1), { disabled: i === t.steps.length - 1, 'aria-label': 'Move down' }), btn('Remove', () => setT({ ...t, steps: t.steps.filter((_, j) => j !== i) }), { disabled: t.steps.length === 1 })] })
-      ] }, s.id)),
-      h('div', { className: 'row', children: [
+      ] }), h(StepInstructions, { step: s, mode, title: s.title || kindLabel(mode, s.kind), onChange: v => set(i, { notes: v }) })] }, s.id)),
+      h('div', { className: 'row', style: { marginTop: 10 }, children: [
         btn('+ ' + kindLabel(mode, 'review'), () => setT({ ...t, steps: [...t.steps, { id: uid(), kind: 'review', who: 'claude-code', required: true, title: kindLabel(mode, 'review'), notes: '' }] })),
         btn('+ ' + kindLabel(mode, 'test'), () => setT({ ...t, steps: [...t.steps, { id: uid(), kind: 'test', who: t.fixer || 'profile-default', required: true, title: kindLabel(mode, 'test'), notes: '' }] })),
         t.steps.some(s => s.kind === 'implement') ? null : btn('+ ' + kindLabel(mode, 'implement'), () => setT({ ...t, steps: [{ id: uid(), kind: 'implement', who: 'profile-default', required: true, title: kindLabel(mode, 'implement'), notes: '' }, ...t.steps] }))
@@ -125,6 +148,12 @@ function Editor({ ctx, initial, options, templates, onDone }) {
         h('label', { children: ['Fixes are made by', h(WhoSelect, { value: t.fixer, options, onChange: v => setT({ ...t, fixer: v }), label: 'Fixer' })] }),
         h('label', { children: ['Fix rounds before it stops and asks you', h('input', { type: 'number', min: 0, max: 5, value: t.max_rounds, onChange: e => setT({ ...t, max_rounds: e.target.value }) })] })
       ] }),
+      mode === 'code' ? h('div', { className: 'row', style: { marginTop: 8 }, children: [
+        h('label', { style: { flexDirection: 'row', alignItems: 'center' }, children: [
+          h('input', { type: 'checkbox', checked: !!t.quick, onChange: e => setT({ ...t, quick: e.target.checked }) }),
+          'Quick reviews: one full review with a time limit, then only the fixes are checked again'] }),
+        t.quick ? h('label', { children: ['Minutes per review', h('input', { type: 'number', min: 5, max: 180, value: t.review_minutes || 20, onChange: e => setT({ ...t, review_minutes: e.target.value }) })] }) : null
+      ] }) : null,
       err ? h('p', { className: 'err', role: 'alert', children: err }) : null,
       h('div', { className: 'row', style: { marginTop: 12 }, children: [btn(busy ? 'Saving…' : 'Save workflow', save, { disabled: busy || !t.name.trim() })] })
     ]
@@ -162,10 +191,11 @@ function Workflows({ ctx, templates, options, profile }) {
         t.mode === 'media' ? h('span', { className: 'pill', children: 'Pictures & video' }) : null,
         t.preset ? h('span', { className: 'pill', children: 'Preset' }) : null] })] }),
       t.description ? h('p', { children: t.description }) : null,
-      h('ol', { style: { margin: '6px 0 8px 18px', padding: 0 }, children: t.steps.map(s => h('li', { children: `${s.title || kindLabel(t.mode, s.kind)} — ${labelFor(s.who, options)}${s.kind !== 'implement' && !s.required ? ' (advice only)' : ''}` }, s.id)) }),
+      h('ol', { style: { margin: '6px 0 8px 18px', padding: 0 }, children: t.steps.map(s => h('li', { children: [`${s.title || kindLabel(t.mode, s.kind)} — ${labelFor(s.who, options)}${s.kind !== 'implement' && !s.required ? ' (advice only)' : ''}`,
+        s.notes ? h('details', { children: [h('summary', { className: 'muted', children: 'Step instructions' }), h('pre', { children: s.notes })] }) : null] }, s.id)) }),
       t.approve ? h('p', { className: 'muted', children: t.next ? `Pauses for your approval, then continues with ${nameOf(t.next)}.` : 'Pauses for your approval before it finishes.' }) : null,
       t.part_of ? h('p', { className: 'muted', children: `Starts by itself when you approve ${nameOf(t.part_of)}.` }) : null,
-      h('p', { className: 'muted', children: `Fixes by ${labelFor(t.fixer, options)} · up to ${t.max_rounds} fix round${t.max_rounds === 1 ? '' : 's'}` }),
+      h('p', { className: 'muted', children: `Fixes by ${labelFor(t.fixer, options)} · up to ${t.max_rounds} fix round${t.max_rounds === 1 ? '' : 's'}${t.quick ? ` · ${t.review_minutes || 20} minutes per review, then only the fixes` : ''}` }),
       h('div', { className: 'row', children: [
         btn('Edit', () => setEditing(t)),
         btn('Duplicate', () => setEditing({ ...JSON.parse(JSON.stringify(t)), isNew: true, id: undefined, name: t.name + ' (copy)' })),
@@ -200,7 +230,7 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
   const open = (sid, prof) => host.openSession(sid, { profile: prof || r.profile, awaitHydration: false }).catch(e => setErr(errText(e)))
   const rounds = [...new Set(r.executions.map(e => e.round))]
   return h('div', { children: [
-    h('div', { className: 'row spread', children: [h('h2', { children: r.session_title ? `${r.session_title} — ${r.name}` : r.name }), pill(r.awaiting === 'approval' && r.status === 'needs-you' ? 'approval' : r.status)] }),
+    h('div', { className: 'row spread', children: [h('h2', { children: r.card ? `${r.card.title} — ${r.name}` : r.session_title ? `${r.session_title} — ${r.name}` : r.name }), pill(r.awaiting === 'approval' && r.status === 'needs-you' ? 'approval' : r.status)] }),
     h('p', { style: { whiteSpace: 'pre-wrap' }, children: r.task.length > 1200 ? r.task.slice(0, 1200) + '…' : r.task }),
     r.parent_run ? h('div', { className: 'row', children: [h('span', { className: 'muted', children: 'Second part of an approved run.' }), onSelect ? btn('Open part 1', () => onSelect(r.parent_run)) : null] }) : null,
     r.next_run ? h('div', { className: 'row', children: [h('span', { className: 'muted', children: 'Approved; continued in a new run.' }), onSelect ? btn('Open the next part', () => onSelect(r.next_run)) : null] }) : null,
@@ -209,6 +239,7 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
       r.status === 'running' ? btn('Pause', () => act('/pause')) : null,
       ['paused', 'needs-you'].includes(r.status) && r.awaiting !== 'approval' ? btn('Resume', () => act('/resume')) : null,
       !['done', 'stopped'].includes(r.status) ? btn('Stop', () => act('/stop')) : null,
+      r.card ? btn(`Open Kanban (board ${r.card.board})`, () => host.navigate('/kanban')) : null,
       r.origin_session ? btn('Open the session it came from', () => open(r.origin_session)) : null
     ] }),
     err ? h('p', { className: 'err', role: 'alert', children: err }) : null,
@@ -217,6 +248,10 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
       h('summary', { children: `Files (${r.deliverables.length})` }),
       h('ul', { children: r.deliverables.map(p => h('li', { className: 'muted', style: { wordBreak: 'break-all' }, children: p }, p)) }),
       h('p', { className: 'muted', children: r.workspace ? `Output folder: ${r.workspace}` : '' })
+    ] }) : null,
+    r.score ? h('div', { children: [
+      h('h3', { style: { marginTop: 14 }, children: `Finish line: ${r.score.items.filter(i => i.state === 'pass').length} of ${r.score.items.length} done${r.score.round === r.round ? '' : ' (last finished review)'}` }),
+      h('ul', { children: r.score.items.map(i => h('li', { className: i.state === 'fail' ? 'err' : i.state === 'open' ? 'muted' : '', children: `${{ pass: 'Done', fail: 'Not done', open: 'Not confirmed' }[i.state]}: ${i.item}${i.why ? ` — ${i.why.slice(0, 300)}` : ''}` }, i.n)) })
     ] }) : null,
     r.acceptance ? h('p', { className: r.acceptance.decision === 'accepted' ? 'muted' : 'err', children: `Chat's acceptance: ${r.acceptance.decision === 'accepted' ? 'ACCEPTED' : 'NOT ACCEPTED'}${r.acceptance.slice ? ` (${r.acceptance.slice})` : ''} — ${r.acceptance.reasons.slice(0, 600)}` }) : null,
     !r.acceptance && r.accept_turn && r.status === 'done' ? h('p', { className: 'muted', children: 'Waiting for the chat’s own acceptance check.' }) : null,
@@ -233,7 +268,7 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
         return h('div', { className: `exec ${e.status} ${bad ? 'bad' : ''}`, children: [
           h('div', { className: 'row spread', children: [
             h('strong', { children: `${e.title} — ${labelFor(e.who, options)}${e.kind !== 'implement' && e.kind !== 'fix' && !e.required ? ' (advice only)' : ''}` }),
-            h('div', { className: 'row', children: [e.verdict ? h('span', { className: 'pill ' + (bad ? 'failed' : 'done'), children: e.verdict.replace('_', ' ').toLowerCase() }) : null, pill(e.status)] })
+            h('div', { className: 'row', children: [e.verdict ? h('span', { className: 'pill ' + (bad ? 'failed' : e.verdict === 'NOT RUN' ? '' : 'done'), children: e.verdict.replace('_', ' ').toLowerCase() }) : null, pill(e.status)] })
           ] }),
           e.status === 'ready' && e.waiting_for ? h('p', { className: 'muted', children: e.waiting_for[0].toUpperCase() + e.waiting_for.slice(1) + '.' }) : null,
           e.error ? h('p', { className: 'err', children: e.error }) : null,
@@ -241,7 +276,7 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
           h('div', { className: 'row', children: [
             e.session_id ? btn('Open session', () => open(e.session_id, r.step_profile || r.profile)) : null,
             (e.status === 'failed' || (e.status === 'done' && bad)) && e.round === r.round && e.kind === r.phase && !['done', 'stopped'].includes(r.status) ? h(Fragment, { children: [
-              h(WhoSelect, { value: swap[e.id] || e.who, options, onChange: v => setSwap({ ...swap, [e.id]: v }), label: 'Retry with' }),
+              h(WhoSelect, { value: swap[e.id] || e.who, options, kind: r.mode === 'media' ? '' : e.kind, onChange: v => setSwap({ ...swap, [e.id]: v }), label: 'Retry with' }),
               btn('Retry', async () => {
                 setLost(null)
                 try { await ctx.rest('/runs/' + runId + '/retry/' + e.id, { method: 'POST', body: { who: swap[e.id] || '' } }); q.refetch() }
@@ -258,7 +293,7 @@ function RunDetail({ ctx, runId, options, profile, onSelect }) {
       h('summary', { children: 'Change who does a step for the rest of this run' }),
       ...r.steps.map(s => h('div', { className: 'row', children: [
         h('span', { style: { minWidth: 160 }, children: s.title }),
-        h(WhoSelect, { value: swap['step-' + s.id] || s.who, options, onChange: v => setSwap({ ...swap, ['step-' + s.id]: v }) }),
+        h(WhoSelect, { value: swap['step-' + s.id] || s.who, options, kind: r.mode === 'media' ? '' : s.kind, onChange: v => setSwap({ ...swap, ['step-' + s.id]: v }) }),
         btn('Apply', () => act('/assign', { step_id: s.id, who: swap['step-' + s.id] || s.who }))
       ] }, s.id)),
       h('div', { className: 'row', children: [
@@ -292,15 +327,170 @@ function Health({ ctx, onSelect }) {
   ] })
 }
 
+// ---- Kanban cards done by a workflow
+const CARD_PREFIX = 'workflow-'
+let cardNames = {}               // workflow id (lower case) -> name, for the badge on the Kanban board
+const cardWorkflows = list => (list || []).filter(t => !t.part_of)   // a second part starts by itself
+async function loadCardNames(ctx) {
+  try { cardNames = Object.fromEntries((await ctx.rest('/templates')).map(t => [t.id.toLowerCase(), t.name])) } catch (e) { /* the id is shown instead */ }
+}
+function cardBadge(card) {
+  const who = card.assignee || ''
+  if (!who.startsWith(CARD_PREFIX)) return null
+  const id = who.slice(CARD_PREFIX.length)
+  const name = cardNames[id] || id
+  return { label: name, tone: 'violet', tooltip: `Done by the workflow "${name}". See it on the Workflows page.` }
+}
+
+// The whole card is filled in here; from then on it lives on the Kanban board.
+function NewCard({ ctx, templates, onDone }) {
+  const over = useQuery({ queryKey: [ID, 'kanban'], queryFn: () => ctx.rest('/kanban'), staleTime: 10000, retry: false })
+  const usable = cardWorkflows(templates.data)
+  const [f, setF] = useState({ board: '', template_id: '', title: '', task: '', finish_line: '', leave_alone: '', folder: null, chat_profile: null, priority: 0, waits_on: [] })
+  const [limits, setLimits] = useState(null)      // null: as saved for the board
+  const [idea, setIdea] = useState('')
+  const [drafter, setDrafter] = useState('profile-default')
+  const [draft, setDraft] = useState(null)        // { id, status, error, draft, was }: the last "Prepare card"
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const boards = (over.data && over.data.boards) || []
+  const board = boards.find(b => b.slug === f.board) || boards[0]
+  const slug = board ? board.slug : ''
+  const forProfile = f.chat_profile === null ? (board && board.profile) || 'default' : f.chat_profile
+  const models = useQuery({ queryKey: [ID, 'models', forProfile], queryFn: () => ctx.rest('/models?chat_profile=' + encodeURIComponent(forProfile)), enabled: !!slug, staleTime: 60000, retry: false })
+  const drafting = !!draft && draft.status === 'working'
+  useEffect(() => {
+    if (!drafting) return
+    let live = true, misses = 0, timer = null
+    const look = async () => {
+      try {
+        const d = await ctx.rest('/kanban/draft/' + draft.id)
+        if (!live) return
+        misses = 0
+        if (d.status !== 'working') return take(d)
+      } catch (e) { if (!live) return; if (++misses >= 5) return setDraft(old => ({ ...old, status: 'failed', error: errText(e) })) }
+      timer = setTimeout(look, 2000)
+    }
+    timer = setTimeout(look, 2000)
+    return () => { live = false; clearTimeout(timer) }
+  }, [draft && draft.id, drafting])
+  function take(d) {
+    if (d.status === 'done') {
+      setF(old => ({ ...old, title: d.draft.title, task: d.draft.task, finish_line: d.draft.done_when.join('\n'), leave_alone: d.draft.leave_alone.join('\n') }))
+      setErr('')
+    }
+    setDraft(old => ({ ...old, ...d }))
+  }
+  const cards = useQuery({ queryKey: [ID, 'kanban-cards', slug], queryFn: () => ctx.rest('/kanban/cards?board=' + encodeURIComponent(slug)), enabled: !!slug, retry: false })
+  const set = change => { setErr(''); setF(old => ({ ...old, ...change })) }
+  if (over.error) return h('p', { className: 'err', children: errText(over.error) })
+  if (!over.data) return h('p', { children: 'Loading…' })
+  if (over.data.problem) return h('p', { className: 'err', children: `Kanban cards aren't available: ${over.data.problem}.` })
+  if (!over.data.enabled) return h('p', { className: 'muted', children: 'Workflows on Kanban cards is turned off. Turn it on in Hermes Market, Plugins, Workflows, settings.' })
+  const workflow = f.template_id || (usable[0] && usable[0].id) || ''
+  const chosen = usable.find(t => t.id === workflow) || {}
+  const media = (chosen.mode || 'code') === 'media'
+  const folder = media ? f.folder || '' : f.folder === null ? (board && board.folder) || '' : f.folder
+  const cardProfile = forProfile   // named as in the other requests: Hermes refuses a body `profile` for another profile
+  const savedLimits = (board && board.limits) || ''
+  const limitsChanged = limits !== null && limits.trim() !== savedLimits
+  async function putLimits() {
+    await ctx.rest('/kanban/limits', { method: 'PUT', body: { board: slug, limits } })
+    await over.refetch()
+    setLimits(null)
+  }
+  async function saveLimits() {
+    setBusy(true); setErr('')
+    try { await putLimits(); host.notify({ kind: 'info', message: 'Saved. Every card on this board follows these limits.' }) } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+  }
+  async function prepare() {
+    setErr(''); setDraft({ id: '', status: 'starting', was: { title: f.title, task: f.task, finish_line: f.finish_line, leave_alone: f.leave_alone } })
+    try {
+      const d = await ctx.rest('/kanban/draft', { method: 'POST', body: { idea, board: slug, template_id: workflow, folder, chat_profile: cardProfile, who: drafter } })
+      setDraft(old => ({ ...old, ...d }))
+    } catch (e) { setDraft(old => ({ ...old, status: 'failed', error: errText(e) })) }
+  }
+  async function create() {
+    setBusy(true); setErr('')
+    try {
+      if (limitsChanged) await putLimits()       // never start a card without the limits shown beside it
+      const made = await ctx.rest('/kanban/cards', { method: 'POST', body: { ...f, board: slug, template_id: workflow, folder, chat_profile: cardProfile } })
+      host.notify({ kind: 'info', message: made.status === 'todo' ? 'Card created. It starts when the cards it waits on are done.' : 'Card created. It starts by itself within a few seconds, or when the card before it is finished.' })
+      onDone()
+    } catch (e) { setErr(errText(e)) } finally { setBusy(false) }
+  }
+  const field = (label, control) => h('label', { style: { flex: '1 1 200px' }, children: [label, control] })
+  const waiting = !!draft && (draft.status === 'starting' || draft.status === 'working')
+  const made = draft && draft.status === 'done' ? draft.draft : null
+  const hadText = draft && draft.was && Object.values(draft.was).some(v => v.trim())
+  const pick = (label, value, options, onChange) => field(label, h('select', { value, disabled: waiting, onChange: e => onChange(e.target.value), children: options.map(([v, text]) => h('option', { value: v, children: text }, v)) }))
+  return h('form', { className: 'card', 'aria-label': 'New Kanban card', onSubmit: e => { e.preventDefault(); if (!busy) create() }, children: [
+    h('h2', { children: 'New Kanban card' }),
+    h('p', { children: 'Fill in the whole card here. After that you follow it on the Kanban board: progress shows as comments, and a card that needs you waits in Review.' }),
+    h('div', { className: 'row', style: { alignItems: 'flex-end' }, children: [
+      pick('Board', slug, boards.map(b => [b.slug, b.name]), v => { setLimits(null); set({ board: v, folder: null, chat_profile: null, waits_on: [] }) }),
+      pick('Workflow', workflow, usable.map(t => [t.id, t.name]), v => set({ template_id: v })),
+      pick('Profile', cardProfile, over.data.profiles.map(p => [p, p]), v => set({ chat_profile: v }))
+    ] }),
+    h('div', { className: 'notice', children: [
+      h('label', { children: ['Your idea, in your own words (optional)', h('textarea', { value: idea, maxLength: 8000, disabled: waiting, placeholder: media ? 'What you want to see, as rough as you like. Name anything that must be in it.' : 'What bothers you or what you want, and anything that must stay as it is.', onChange: e => setIdea(e.target.value) })] }),
+      h('div', { className: 'row', style: { marginTop: 8 }, children: [
+        btn(waiting ? 'Preparing…' : made ? 'Prepare again' : 'Prepare card', prepare, { disabled: busy || waiting || idea.trim().length < 10 || !workflow }),
+        h('span', { className: 'muted', children: 'Written by' }),
+        h(WhoSelect, { value: drafter, options: ((models.data && models.data.options) || [{ id: 'profile-default', label: "This profile's default model", group: 'Hermes' }]).filter(o => o.id !== 'claude-code'), onChange: setDrafter, label: 'Model that writes the draft' })
+      ] }),
+      h('p', { className: 'muted', role: 'status', children: waiting ? (media ? 'Working out the details and writing the card.' : 'Reading the project and writing the card.') + ' This can take a few minutes; keep this form open. The boxes below open again when it is done.'
+        : made ? 'Filled in below. Check it and change what you like: nothing starts until you press Create card.'
+          : media ? 'A model adds detail to your idea (look, place, light, action, sound) and fills in the title and "What to do" below. You check it before anything starts.'
+            : 'A model fills in the boxes below for you: title, "What to do", "Done when" and "Leave alone". You check them before anything starts.' }),
+      draft && draft.status === 'failed' ? h('p', { className: 'err', role: 'alert', children: draft.error }) : null,
+      made && made.questions.length ? h('div', { children: [h('strong', { children: 'Worth deciding first' }), h('ul', { children: made.questions.map((q, i) => h('li', { children: q }, i)) }),
+        h('p', { className: 'muted', children: 'Add your answers to the idea and press Prepare again, or write them into "What to do".' })] }) : null,
+      made && made.too_big ? h('p', { className: 'err', children: `This may be too big for one card. ${made.too_big}` }) : null,
+      made && hadText ? h('button', { type: 'button', className: 'link', onClick: () => { set(draft.was); setDraft(null) }, children: 'Undo: put back what was in the form' }) : null
+    ] }),
+    h('div', { className: 'row', style: { margin: '8px 0' }, children: field('Title', h(Input, { value: f.title, maxLength: 200, disabled: waiting, onChange: e => set({ title: e.target.value }) })) }),
+    media ? h('p', { className: 'muted', children: (chosen.mac_render ? 'Video waits while coding work is going on; comment "now" on the card to start it anyway. ' : chosen.next ? 'Two parts: you pick from the pictures on the card, then the video is made. ' : '') + 'The results are attached to the card, and you look at them before it is Done.' }) : null,
+    h('label', { children: [media ? 'What to do, and how to tell it is done' : 'What to do', h('textarea', { value: f.task, disabled: waiting, onChange: e => set({ task: e.target.value }) })] }),
+    media ? null : h('label', { style: { marginTop: 8 }, children: ['Done when (one checkable result per line)', h('textarea', { value: f.finish_line, disabled: waiting, placeholder: 'The choice is still there after closing and reopening the app\nThe full test suite passes', onChange: e => set({ finish_line: e.target.value }) })] }),
+    media ? null : h('p', { className: 'muted', children: 'The reviewers mark each line as done or not, every round. A line that fails twice comes back to you early.' }),
+    media ? null : h('label', { style: { marginTop: 8 }, children: ['Leave alone (one thing per line, only for this card)', h('textarea', { value: f.leave_alone, disabled: waiting, placeholder: 'The video player\nThe saved workouts', onChange: e => set({ leave_alone: e.target.value }) })] }),
+    h('details', { open: limits !== null || undefined, children: [
+      h('summary', { children: `Limits for every card on this board${savedLimits ? '' : ' (none yet)'}` }),
+      h('label', { children: ['What no card here may do or change', h('textarea', { value: limits === null ? savedLimits : limits, maxLength: 2000, placeholder: 'Never touch the tablet.\nNo downloads without asking.', onChange: e => { setErr(''); setLimits(e.target.value) } })] }),
+      h('div', { className: 'row', children: [btn('Save limits', saveLimits, { disabled: busy || !limitsChanged }), h('span', { className: 'muted', children: 'Unsaved changes are saved when you create the card.' })] })
+    ] }),
+    h('div', { className: 'row', style: { margin: '8px 0', alignItems: 'flex-end' }, children: [
+      field(media ? 'Folder with reference files (full path, optional)' : 'Folder to work in (full path)', h(Input, { value: folder, onChange: e => set({ folder: e.target.value }) })),
+      h('label', { children: ['Priority (higher goes first)', h('input', { type: 'number', value: f.priority, onChange: e => set({ priority: e.target.value }) })] })
+    ] }),
+    cards.data && cards.data.length ? h('details', { children: [
+      h('summary', { children: `Wait for other cards first${f.waits_on.length ? ` (${f.waits_on.length})` : ''}` }),
+      ...cards.data.map(c => h('div', { className: 'row', children: h('label', { style: { flexDirection: 'row' }, children: [
+        h('input', { type: 'checkbox', checked: f.waits_on.includes(c.id), onChange: e => set({ waits_on: e.target.checked ? [...f.waits_on, c.id] : f.waits_on.filter(x => x !== c.id) }) }),
+        `${c.title} (${c.status})`] }) }, c.id))
+    ] }) : null,
+    err ? h('p', { className: 'err', role: 'alert', children: err }) : null,
+    h('div', { className: 'row', style: { marginTop: 10 }, children: [
+      btn(busy ? 'Creating…' : 'Create card', create, { variant: 'default', disabled: busy || waiting || !f.title.trim() || !f.task.trim() || !workflow }),
+      btn('Cancel', onDone, { disabled: busy })
+    ] })
+  ] })
+}
+
 function Runs({ ctx, templates, options, profile, session, apiReady }) {
   const runs = useQuery({ queryKey: [ID, 'runs'], queryFn: () => ctx.rest('/runs'), refetchInterval: 4000, retry: false })
   const [chosen, setChosen] = useState(null)
+  const [making, setMaking] = useState(false)
   const sel = chosen || (runs.data && runs.data[0] && runs.data[0].id)
-  return h(Fragment, { children: [h(Health, { ctx, onSelect: setChosen }), h('div', { className: 'grid', children: [
+  return h(Fragment, { children: [h(Health, { ctx, onSelect: setChosen }),
+    h('div', { style: { margin: '12px 0 0' }, children: making ? h(NewCard, { ctx, templates, onDone: () => setMaking(false) }) : btn('New Kanban card', () => setMaking(true)) }),
+    h('div', { className: 'grid', children: [
     h('aside', { className: 'list', children: [
       h('h2', { children: 'Runs' }),
       ...(runs.data || []).map(r => h('div', { className: 'card ' + (r.id === sel ? 'sel' : ''), style: { cursor: 'pointer' }, onClick: () => setChosen(r.id), children: [
-        h('div', { className: 'row spread', children: [h('strong', { children: r.session_title || r.name }), pill(r.awaiting === 'approval' && r.status === 'needs-you' ? 'approval' : r.status)] }),
+        h('div', { className: 'row spread', children: [h('strong', { children: (r.card && r.card.title) || r.session_title || r.name }), pill(r.awaiting === 'approval' && r.status === 'needs-you' ? 'approval' : r.status)] }),
+        r.card ? h('span', { className: 'muted', children: `${r.name} · Kanban: ${r.card.board}` }) : null,
         r.session_title ? h('span', { className: 'muted', children: `${r.name} · ${r.profile}${r.slice ? ' · ' + r.slice : ''}${r.accepted ? ' · ' + r.accepted : ''}` }) : null,
         h('p', { className: 'muted', children: `${r.task.slice(0, 90)}${r.task.length > 90 ? '…' : ''}` }),
         h('span', { className: 'muted', children: ago(r.updated_at) })
@@ -605,6 +795,11 @@ export default {
     ctx.register({ id: 'fresh-chat', area: COMPOSER_AREAS.actions, render: () => h(FreshChatButton, { ctx }) })
     const stopCarry = watchCarry(ctx)
     if (ctx.onDispose) ctx.onDispose(stopCarry)
+    loadCardNames(ctx)
+    const again = setInterval(() => loadCardNames(ctx), 60000)
+    if (ctx.onDispose) ctx.onDispose(() => clearInterval(again))
+    // By name, not the SDK's KANBAN_CARD_AREAS: importing a name an older Desktop lacks would break the whole page.
+    ctx.register({ id: 'card-workflow', area: 'kanban.card.badges', data: { decorate: cardBadge } })
     ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Workflows', codicon: 'git-pull-request' } })
     ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => h(DefaultProfileGate, { name: 'Workflows', path: PATH, children: from => h(Page, { ctx, from }) }) })
     ctx.register({ id: 'open', area: PALETTE_AREA, data: { label: 'Open Workflows', onSelect: () => host.navigate(PATH) } })

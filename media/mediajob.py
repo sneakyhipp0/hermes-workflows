@@ -10,6 +10,10 @@ This helper keeps the step in charge instead:
                                                                      JOB STILL RUNNING (run the same wait again)
   python mediajob.py list  --dir OUTPUT_FOLDER                         every job in the folder and its state
 
+If the job's process on this PC dies while its render goes on elsewhere, `wait` runs the same command again to follow that
+render - only for commands that printed "MEDIAJOB-CAN-RESUME <render job>"; they get that id in MEDIAJOB_RESUME and must
+not start anything new.
+
 Jobs live in OUTPUT_FOLDER/_jobs/<id>.*: .json (what to run; written once by `start`), .runner (the launched
 process id; written by `start`), .pid (written by the job itself), .log (output), .exit (exit code, last). Each file has
 one writer and is published atomically. The command keeps running if the agent's turn ends; waiting again later picks
@@ -26,6 +30,7 @@ import uuid
 from pathlib import Path
 
 POLL_S = 5
+RESUMES = 3                 # how often a job whose process died is picked up again
 STARTUP_GRACE_S = 60        # a job whose process hasn't recorded itself yet counts as starting this long
 
 
@@ -98,11 +103,22 @@ def cmd_start(a) -> int:
     d = jobs_dir(a.dir)
     job = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     publish(d / f"{job}.json", json.dumps({"id": job, "command": a.command, "cwd": os.getcwd(), "started": time.time()}))
+    launch(a.dir, job)
+    print(f"JOB STARTED {job}")
+    print(f"Wait for it with: python \"{Path(__file__).resolve()}\" wait --dir \"{Path(a.dir).resolve()}\" --job {job}")
+    return 0
+
+
+def launch(folder: str, job: str, resume: str = "") -> None:
+    """Start the detached process that runs the job's command (again, to follow render job `resume`)."""
+    d = jobs_dir(folder)
     flags = 0
     if os.name == "nt":
         # Its own process group, no console, and out of the caller's job object, so it outlives the terminal call.
         flags = 0x00000008 | 0x00000200 | 0x01000000      # DETACHED_PROCESS | NEW_PROCESS_GROUP | BREAKAWAY_FROM_JOB
-    args = [sys.executable, str(Path(__file__).resolve()), "_run", "--dir", str(Path(a.dir).resolve()), "--job", job]
+    args = [sys.executable, str(Path(__file__).resolve()), "_run", "--dir", str(Path(folder).resolve()), "--job", job]
+    if resume:
+        args += ["--resume", resume]
     try:
         p = subprocess.Popen(args, creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, close_fds=True, start_new_session=os.name != "nt")
@@ -112,9 +128,31 @@ def cmd_start(a) -> int:
         p = subprocess.Popen(args, creationflags=flags & ~0x01000000, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     publish(d / f"{job}.runner", str(p.pid))
-    print(f"JOB STARTED {job}")
-    print(f"Wait for it with: python \"{Path(__file__).resolve()}\" wait --dir \"{Path(a.dir).resolve()}\" --job {job}")
-    return 0
+
+
+def pick_up(folder: str, job: str) -> str:
+    """The job's process is gone: follow its render again if the command can. Returns the render job, or ""."""
+    d = jobs_dir(folder)
+    log = d / f"{job}.log"
+    text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+    can = re.findall(r"^MEDIAJOB-CAN-RESUME (\d{8}-\d{6}-[0-9a-f]+)\s*$", text, re.M)
+    if len(set(can)) != 1 or (d / f"{job}.lost-checked").exists():
+        return ""
+    claims = list(d.glob(f"{job}.resume-*"))
+    claim = d / f"{job}.resume-{read_int(d / f'{job}.runner')}"      # one per process that died, so one waiter acts
+    try:
+        if len(claims) >= RESUMES and claim not in claims:
+            return ""
+        with open(claim, "x") as f:
+            f.write(str(time.time()))
+    except FileExistsError:
+        try:
+            fresh = time.time() - claim.stat().st_mtime < STARTUP_GRACE_S
+        except OSError:
+            fresh = False
+        return can[0] if fresh else ""                              # another waiter is starting it right now
+    launch(folder, job, can[0])
+    return can[0]
 
 
 def cmd_run(a) -> int:
@@ -126,6 +164,9 @@ def cmd_run(a) -> int:
     with open(d / f"{a.job}.log", "ab", buffering=0) as log:
         try:
             env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+            env.pop("MEDIAJOB_RESUME", None)
+            if a.resume:
+                env["MEDIAJOB_RESUME"] = a.resume
             code = subprocess.call(info["command"], cwd=info.get("cwd") or None, stdout=log, stderr=log,
                                    stdin=subprocess.DEVNULL, env=env)
         except Exception as exc:                       # e.g. the program does not exist
@@ -160,6 +201,14 @@ def cmd_wait(a) -> int:
             sys.stdout.write(chunk.decode("utf-8", "replace").replace("\r\n", "\n"))
             sys.stdout.flush()
         st = state(d, job)
+        if st["state"] == "lost":
+            mac = pick_up(a.dir, job)
+            if mac:
+                print(f"\n[mediajob] the process on this PC had stopped; following render job {mac} again", flush=True)
+                time.sleep(1)
+                if time.time() < end:
+                    continue
+                st["state"] = "running"
         if st["state"] != "running":
             break
         if time.time() >= end:
@@ -210,6 +259,7 @@ def main(argv=None) -> int:
     r = sub.add_parser("_run")
     r.add_argument("--dir", required=True)
     r.add_argument("--job", required=True)
+    r.add_argument("--resume", default="")
     a = ap.parse_args(argv)
     if a.cmd == "start":
         if a.command and a.command[0] == "--":
